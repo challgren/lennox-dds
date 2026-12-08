@@ -5,7 +5,7 @@
 #
 # Build context = repo root:
 #   docker build -f research/dds/docker/Dockerfile -t lennox-dds:3.22 .
-# Run (needs outbound UDP to the relay 4.151.164.12:4445-4447):
+# Run (needs outbound UDP to the relay 20.225.58.119:4445-4447):
 #   docker run --rm --network host \
 #     -v $PWD/research/security/bundle:/security:ro \
 #     -e LENNOX_PARTITION=5212374 \

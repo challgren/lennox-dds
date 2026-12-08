@@ -101,6 +101,10 @@ def _load_addon_options() -> None:
     os.environ.setdefault("DCPS_DEBUG", str(opts.get("dcps_debug", 0)))
     # Health check: max seconds without a sample before the container is UNHEALTHY.
     os.environ.setdefault("HEALTH_MAX_AGE", str(opts.get("health_max_age", 300)))
+    # Relay override: Lennox has moved the RtpsRelay to a new IP before (2026-12-07),
+    # so the address baked into the ini can be replaced without a new image.
+    if opts.get("relay_host"):
+        os.environ.setdefault("LENNOX_RELAY_HOST", str(opts["relay_host"]).strip())
     # Debug: `debug` logs every raw sample (any model) for bug reports. `debug_away`
     # additionally subscribes read-only to the away topic (away-state RE).
     if opts.get("debug") or opts.get("debug_away"):
@@ -322,6 +326,43 @@ _load_addon_options()
 
 BRIDGE_BIN = os.environ.get("BRIDGE_BIN", "/app/lennox_zone_status_sub")
 INI = os.environ.get("LENNOX_CONFIG", "/config/opendds_rtps.ini")
+
+
+_RELAY_LINE = re.compile(r"(?m)^((?:Spdp|Sedp|Data)RtpsRelayAddress=)([^:\s]+)(:\d+)[ \t]*$")
+
+
+def _apply_relay_override(ini: str) -> str:
+    """Log the RtpsRelay address in use and, when LENNOX_RELAY_HOST (add-on option
+    `relay_host`, an IP or hostname) is set, write a copy of the ini that points the
+    SPDP/SEDP/data relay addresses at it (ports unchanged). Returns the ini to use."""
+    try:
+        with open(ini, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as err:
+        print(f"[bridge-server] cannot read {ini}: {err}", flush=True)
+        return ini
+    found = _RELAY_LINE.search(text)
+    host = os.environ.get("LENNOX_RELAY_HOST", "").strip()
+    if not host:
+        print(f"[bridge-server] relay = {found.group(2) if found else '?'} (built-in)", flush=True)
+        return ini
+    try:
+        ip = socket.gethostbyname(host)  # accepts a dotted IP or a hostname
+        if not found:
+            raise ValueError("no *RtpsRelayAddress lines in the ini")
+        out = os.environ.get("LENNOX_CONFIG_RENDERED", "/tmp/opendds_rtps.ini")
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(_RELAY_LINE.sub(lambda m: f"{m.group(1)}{ip}{m.group(3)}", text))
+        print(f"[bridge-server] relay = {ip} (relay_host override; built-in was "
+              f"{found.group(2)})", flush=True)
+        return out
+    except (OSError, ValueError) as err:
+        print(f"[bridge-server] relay_host override '{host}' failed ({err}); "
+              f"using built-in {found.group(2) if found else '?'}", flush=True)
+        return ini
+
+
+INI = _apply_relay_override(INI)
 SEC_DIR = os.environ.get("LENNOX_SECURITY_DIR", "/security")
 DOMAIN = os.environ.get("LENNOX_DOMAIN", "0")
 TOPIC = os.environ.get("LENNOX_TOPIC", "LCC Zone Status")

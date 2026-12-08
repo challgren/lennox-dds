@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.22
+
+- **Fix: no data / add-on restarting every 5 minutes.** Lennox moved their realtime
+  relay server to a new address on 2026-12-07 (`4.151.164.12` → `20.225.58.119`).
+  The old address was built into the add-on, so the bridge started normally but
+  never received a sample, every entity went **unavailable**, and the watchdog
+  restarted the add-on in a loop. The built-in address is updated.
+- **New optional `relay_host` setting.** If Lennox moves the relay again you can
+  enter the new IP or hostname in the add-on configuration instead of waiting for
+  a new release. Leave it blank normally.
+- The add-on log now prints the relay address in use at startup (`relay = …`).
+
 ## 0.1.21
 
 - **System config reader (groundwork for air/comfort settings).** The bridge now

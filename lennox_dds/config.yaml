@@ -15,7 +15,7 @@
 #      config at /config/lennox_dds/security/ (mapped read-only; see security_dir).
 # Nothing secret is baked into the image.
 name: Lennox iComfort DDS Bridge
-version: "0.1.21"
+version: "0.1.22"
 slug: lennox_dds
 description: OpenDDS sidecar bridging Lennox iComfort (M30 / prod4) realtime data to Home Assistant.
 url: https://github.com/challgren/lennox-dds
@@ -55,6 +55,10 @@ schema:
   # domain (0) and topic ("LCC Zone Status") are fixed by the protocol and no
   # longer configurable -- the bridge reads many hardcoded companion topics.
   security_dir: "str?"
+  # Optional: IP or hostname of the Lennox RtpsRelay, replacing the address built
+  # into the image. Leave blank normally; set it if Lennox moves the relay again
+  # (symptom: add-on runs but receives no data and restarts every 5 minutes).
+  relay_host: "str?"
   dcps_debug: int
   # Seconds without a zoneStatus sample before the add-on reports UNHEALTHY. The M30
   # has multi-minute quiet gaps, so keep this generous (default 300). Enable the
