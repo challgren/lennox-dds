@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.23
+
+- **The add-on now finds Lennox's relay server by itself.** At every start it asks
+  Lennox's load balancer where the realtime relay currently is — the same lookup the
+  mobile app does — instead of relying on an address built into the image. If Lennox
+  moves the relay again (as on 2026-12-07) a restart is enough; no update needed.
+  Requires `lennox_email` to be set (the lookup is routed by account).
+- If the lookup is unreachable the add-on uses the last address it was given, and
+  failing that the built-in one. The `relay_host` setting still overrides everything.
+
 ## 0.1.22
 
 - **Fix: no data / add-on restarting every 5 minutes.** Lennox moved their realtime

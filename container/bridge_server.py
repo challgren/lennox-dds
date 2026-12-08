@@ -105,6 +105,9 @@ def _load_addon_options() -> None:
     # so the address baked into the ini can be replaced without a new image.
     if opts.get("relay_host"):
         os.environ.setdefault("LENNOX_RELAY_HOST", str(opts["relay_host"]).strip())
+    # The relay load balancer routes by account id, so the lookup needs the email.
+    if opts.get("lennox_email"):
+        os.environ.setdefault("LENNOX_RELAY_ID", str(opts["lennox_email"]).strip())
     # Debug: `debug` logs every raw sample (any model) for bug reports. `debug_away`
     # additionally subscribes read-only to the away topic (away-state RE).
     if opts.get("debug") or opts.get("debug_away"):
@@ -328,13 +331,57 @@ BRIDGE_BIN = os.environ.get("BRIDGE_BIN", "/app/lennox_zone_status_sub")
 INI = os.environ.get("LENNOX_CONFIG", "/config/opendds_rtps.ini")
 
 
-_RELAY_LINE = re.compile(r"(?m)^((?:Spdp|Sedp|Data)RtpsRelayAddress=)([^:\s]+)(:\d+)[ \t]*$")
+_RELAY_LINE = re.compile(r"(?m)^((Spdp|Sedp|Data)RtpsRelayAddress=)([^:\s]+)(:\d+)[ \t]*$")
+_RELAY_ADDR = re.compile(r"^[A-Za-z0-9.\-]+:\d{1,5}$")
+RELAY_JSON_URL = os.environ.get("LENNOX_RELAY_JSON_URL",
+                                "https://relay.plantdevices.myicomfort.com/relay.json")
+RELAY_CACHE = os.environ.get("LENNOX_RELAY_CACHE", "/data/relay.json")
+
+
+def _relay_addrs(doc: dict) -> dict | None:
+    """{'Spdp'|'Sedp'|'Data': 'host:port'} from a relay.json document, or None."""
+    out = {k: str(doc.get(f"{k}RtpsRelayAddress", "")) for k in ("Spdp", "Sedp", "Data")}
+    return out if all(_RELAY_ADDR.match(v) for v in out.values()) else None
+
+
+def _lookup_relay() -> tuple[dict | None, str]:
+    """Ask Lennox's relay load balancer where the RtpsRelay currently is, the way the
+    app's native libLCS does: GET relay.json with a `User-Data` header carrying
+    {"kind":"Owner","id":"android_<account email>"} (the balancer routes on the id and
+    answers 400/503 without it). Falls back to the last good answer cached in /data.
+    Returns (addresses, source) or (None, reason)."""
+    ident = os.environ.get("LENNOX_RELAY_ID", "").strip()
+    if not ident or any(c in ident for c in "\r\n"):
+        return None, "no account email"
+    user_data = json.dumps({"kind": "Owner", "id": f"android_{ident}"}, separators=(",", ":"))
+    try:
+        req = urllib.request.Request(RELAY_JSON_URL, headers={"User-Data": user_data})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            body = resp.read().decode("utf-8")
+        addrs = _relay_addrs(json.loads(body))
+        if not addrs:
+            raise ValueError("relay.json has no usable relay addresses")
+        with suppress(OSError):
+            with open(RELAY_CACHE, "w", encoding="utf-8") as fh:
+                fh.write(body)
+        return addrs, "relay.json lookup"
+    except Exception as err:  # noqa: BLE001 - any failure falls back
+        reason = f"relay.json lookup failed ({err})"
+    try:
+        with open(RELAY_CACHE, encoding="utf-8") as fh:
+            addrs = _relay_addrs(json.load(fh))
+        if addrs:
+            print(f"[bridge-server] {reason}; using the last known relay", flush=True)
+            return addrs, "cached relay.json"
+    except (OSError, ValueError):
+        pass
+    return None, reason
 
 
 def _apply_relay_override(ini: str) -> str:
-    """Log the RtpsRelay address in use and, when LENNOX_RELAY_HOST (add-on option
-    `relay_host`, an IP or hostname) is set, write a copy of the ini that points the
-    SPDP/SEDP/data relay addresses at it (ports unchanged). Returns the ini to use."""
+    """Pick the RtpsRelay address and return the ini to launch with. Order: the
+    `relay_host` add-on option (LENNOX_RELAY_HOST, IP or hostname; ports unchanged),
+    else Lennox's relay.json lookup, else the address built into the ini."""
     try:
         with open(ini, encoding="utf-8") as fh:
             text = fh.read()
@@ -342,24 +389,33 @@ def _apply_relay_override(ini: str) -> str:
         print(f"[bridge-server] cannot read {ini}: {err}", flush=True)
         return ini
     found = _RELAY_LINE.search(text)
+    builtin = found.group(3) if found else "?"
     host = os.environ.get("LENNOX_RELAY_HOST", "").strip()
-    if not host:
-        print(f"[bridge-server] relay = {found.group(2) if found else '?'} (built-in)", flush=True)
+    addrs, source = None, ""
+    if host:
+        try:
+            ip = socket.gethostbyname(host)  # accepts a dotted IP or a hostname
+            addrs = {m.group(2): ip + m.group(4) for m in _RELAY_LINE.finditer(text)}
+            source = "relay_host override"
+        except OSError as err:
+            print(f"[bridge-server] relay_host '{host}' failed ({err})", flush=True)
+    if not addrs:
+        addrs, source = _lookup_relay()
+    if not addrs or not found:
+        print(f"[bridge-server] relay = {builtin} (built-in; {source})", flush=True)
         return ini
+    out = os.environ.get("LENNOX_CONFIG_RENDERED", "/tmp/opendds_rtps.ini")
     try:
-        ip = socket.gethostbyname(host)  # accepts a dotted IP or a hostname
-        if not found:
-            raise ValueError("no *RtpsRelayAddress lines in the ini")
-        out = os.environ.get("LENNOX_CONFIG_RENDERED", "/tmp/opendds_rtps.ini")
         with open(out, "w", encoding="utf-8") as fh:
-            fh.write(_RELAY_LINE.sub(lambda m: f"{m.group(1)}{ip}{m.group(3)}", text))
-        print(f"[bridge-server] relay = {ip} (relay_host override; built-in was "
-              f"{found.group(2)})", flush=True)
-        return out
-    except (OSError, ValueError) as err:
-        print(f"[bridge-server] relay_host override '{host}' failed ({err}); "
-              f"using built-in {found.group(2) if found else '?'}", flush=True)
+            fh.write(_RELAY_LINE.sub(
+                lambda m: m.group(1) + addrs.get(m.group(2), m.group(3) + m.group(4)), text))
+    except OSError as err:
+        print(f"[bridge-server] cannot write {out} ({err}); relay = {builtin} (built-in)",
+              flush=True)
         return ini
+    print(f"[bridge-server] relay = {addrs.get('Spdp')} ({source}; built-in {builtin})",
+          flush=True)
+    return out
 
 
 INI = _apply_relay_override(INI)
