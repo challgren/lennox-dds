@@ -183,6 +183,84 @@ def _cert_not_before(path: str) -> float | None:
         return None
 
 
+def _cert_not_after(path: str) -> float | None:
+    """UTC epoch of a PEM cert's notAfter (same stdlib trick as _cert_not_before)."""
+    try:
+        import ssl
+        na = ssl._ssl._test_decode_cert(path)["notAfter"]
+        return calendar.timegm(time.strptime(na, "%b %d %H:%M:%S %Y %Z"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _permissions_not_after(path: str) -> float | None:
+    """UTC epoch of the earliest <not_after> in a signed permissions document. The
+    .p7s is S/MIME clear-signed, so the XML is readable without verifying it."""
+    try:
+        with open(path, "rb") as fh:
+            stamps = re.findall(rb"<not_after>\s*([^<\s]+)\s*</not_after>", fh.read())
+        out = []
+        for raw in stamps:
+            txt = raw.decode("ascii").rstrip("Zz").split(".")[0]  # drop fraction + Z
+            out.append(calendar.timegm(time.strptime(txt, "%Y-%m-%dT%H:%M:%S")))
+        return min(out) if out else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _bundle_expiry(d: str) -> float | None:
+    """When the bundle in `d` stops being usable: the earlier of the permissions
+    document's not_after (Lennox issues ~90 days) and the identity cert's notAfter
+    (~1 year). None if neither can be read."""
+    stamps = [t for t in (_permissions_not_after(os.path.join(d, "permissions.xml.p7s")),
+                          _cert_not_after(os.path.join(d, "identity.pem"))) if t]
+    return min(stamps) if stamps else None
+
+
+# Re-provision when the cached bundle has less than this left (seconds).
+BUNDLE_REFRESH_MARGIN = int(os.environ.get("LENNOX_BUNDLE_REFRESH_DAYS", "14")) * 86400
+_PROVISION_OPTS: dict = {}  # creds for the running bridge's periodic refresh
+
+
+def _run_provisioning(email: str, password: str, dest: str) -> None:
+    """Run fetch_security_docs.py into `dest`, logging its (token-redacted) tail."""
+    import subprocess
+    env = {**os.environ, "LENNOX_EMAIL": str(email), "LENNOX_PASSWORD": str(password),
+           "LENNOX_BUNDLE_DIR": dest, "PYTHONPATH": "/app"}
+    try:
+        r = subprocess.run(["python3", "/app/fetch_security_docs.py"], env=env, cwd="/app",
+                           capture_output=True, text=True, timeout=180)
+        out = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer <redacted>", r.stdout + r.stderr)
+        for line in out.strip().splitlines()[-25:]:
+            print("  [provision] " + line, flush=True)
+    except Exception as err:  # noqa: BLE001
+        print(f"[bridge-server] provisioning error: {err}", flush=True)
+
+
+def _refresh_bundle(email: str, password: str, cache: str) -> bool:
+    """Fetch a fresh bundle next to the cache and swap it in only if it is complete
+    and lasts longer than the current one, so a failed refresh never destroys a
+    bundle that still works. Returns True if the cache was replaced."""
+    import shutil
+    staging = cache.rstrip("/") + ".new"
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging, exist_ok=True)
+    try:
+        _run_provisioning(email, password, staging)
+        new_exp, old_exp = _bundle_expiry(staging), _bundle_expiry(cache)
+        if not _bundle_complete(staging) or not new_exp or (old_exp and new_exp <= old_exp):
+            print("[bridge-server] bundle refresh did not yield a newer complete bundle; "
+                  "keeping the current one", flush=True)
+            return False
+        for name in os.listdir(staging):
+            os.replace(os.path.join(staging, name), os.path.join(cache, name))
+        print(f"[bridge-server] DDS-Security bundle refreshed; valid until "
+              f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(new_exp))}", flush=True)
+        return True
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def await_identity_valid() -> None:
     """OpenDDS-Security validates our own identity cert's notBefore at participant
     creation with zero skew tolerance. Freshly-minted Lennox certs start ~now, so
@@ -207,7 +285,6 @@ def _provision_from_creds(opts: dict) -> str | None:
     """If lennox_email/lennox_password are set, fetch the DDS-Security bundle into
     the add-on's persistent /data/security (cached across restarts) and set
     LENNOX_PARTITION from the derived homeId. Returns the bundle dir or None."""
-    import subprocess
     email, password = opts.get("lennox_email"), opts.get("lennox_password")
     if not (email and password):
         return None
@@ -217,8 +294,22 @@ def _provision_from_creds(opts: dict) -> str | None:
     # minted while the clock was skewed can read 'not yet valid' forever -> re-mint).
     nb = _cert_not_before(os.path.join(cache, "identity.pem"))
     cache_ok = _bundle_complete(cache) and (nb is None or nb <= time.time() + 60)
-    if cache_ok:
-        print("[bridge-server] using cached provisioned bundle (/data/security)", flush=True)
+    _PROVISION_OPTS.update(email=email, password=password, cache=cache)
+    exp = _bundle_expiry(cache) if cache_ok else None
+    if cache_ok and exp and exp - time.time() < BUNDLE_REFRESH_MARGIN:
+        # Permissions are only issued for ~90 days. Renew ahead of time, keeping the
+        # old bundle if the renewal fails and it has not actually expired yet.
+        left = (exp - time.time()) / 86400
+        print(f"[bridge-server] cached bundle expires in {left:.1f} days; refreshing "
+              "from Lennox login...", flush=True)
+        if not _refresh_bundle(email, password, cache) and left <= 0:
+            print("[bridge-server] cached bundle has EXPIRED and could not be renewed; "
+                  "DDS will not connect until Lennox login/provisioning succeeds",
+                  flush=True)
+    elif cache_ok:
+        until = time.strftime("%Y-%m-%d", time.gmtime(exp)) if exp else "unknown"
+        print(f"[bridge-server] using cached provisioned bundle (/data/security), "
+              f"valid until {until}", flush=True)
     else:
         if _bundle_complete(cache) and nb and nb > time.time() + 60:
             print(f"[bridge-server] cached identity not-yet-valid ({int(nb - time.time())}s "
@@ -227,16 +318,7 @@ def _provision_from_creds(opts: dict) -> str | None:
                 with suppress(OSError):
                     os.remove(os.path.join(cache, f))
         print("[bridge-server] provisioning DDS-Security bundle from Lennox login...", flush=True)
-        env = {**os.environ, "LENNOX_EMAIL": str(email), "LENNOX_PASSWORD": str(password),
-               "LENNOX_BUNDLE_DIR": cache, "PYTHONPATH": "/app"}
-        try:
-            r = subprocess.run(["python3", "/app/fetch_security_docs.py"], env=env, cwd="/app",
-                               capture_output=True, text=True, timeout=180)
-            out = re.sub(r"(?i)bearer\s+[A-Za-z0-9._-]+", "Bearer <redacted>", r.stdout + r.stderr)
-            for line in out.strip().splitlines()[-25:]:
-                print("  [provision] " + line, flush=True)
-        except Exception as err:  # noqa: BLE001
-            print(f"[bridge-server] provisioning error: {err}", flush=True)
+        _run_provisioning(email, password, cache)
     if not _bundle_complete(cache):
         print("[bridge-server] provisioning did not yield a complete bundle; "
               "falling back to a user-supplied bundle", flush=True)
@@ -759,6 +841,28 @@ async def _run_bridge() -> None:
         _bridge_proc = None
 
 
+async def _bundle_refresh_loop() -> None:
+    """The add-on can stay up for months, but Lennox permissions last ~90 days. Check
+    every 6 hours; once the bundle is inside the refresh margin, renew it and restart
+    the DDS subprocess (the _run_bridge loop relaunches it) so it loads the new docs."""
+    while True:
+        await asyncio.sleep(6 * 3600)
+        opts = _PROVISION_OPTS
+        if not opts or opts.get("cache") != SEC_DIR:
+            return  # user-supplied bundle (Option B): nothing we can renew
+        exp = _bundle_expiry(SEC_DIR)
+        if not exp or exp - time.time() >= BUNDLE_REFRESH_MARGIN:
+            continue
+        print(f"[bridge-server] bundle expires in {(exp - time.time()) / 86400:.1f} days; "
+              "refreshing from Lennox login...", flush=True)
+        ok = await asyncio.to_thread(_refresh_bundle, opts["email"], opts["password"], SEC_DIR)
+        proc = _bridge_proc
+        if ok and proc is not None and proc.returncode is None:
+            print("[bridge-server] restarting DDS bridge to load the new bundle", flush=True)
+            with suppress(ProcessLookupError):
+                proc.terminate()
+
+
 async def _forward_stderr(stream: asyncio.StreamReader) -> None:
     """Re-emit the C++ bridge's stderr through our timestamped print()."""
     async for raw in stream:
@@ -794,7 +898,9 @@ async def main() -> None:
         # network), not the 0.0.0.0 bind address.
         _post_discovery(socket.gethostname(), WS_PORT)
         bridge = asyncio.create_task(_run_bridge())
+        refresher = asyncio.create_task(_bundle_refresh_loop())
         await stop.wait()
+        refresher.cancel()
         print("[bridge-server] shutdown signal; stopping bridge", flush=True)
         bridge.cancel()
         with suppress(asyncio.CancelledError):

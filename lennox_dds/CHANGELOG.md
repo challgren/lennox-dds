@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.24
+
+- **Fix: the add-on would stop working ~90 days after first setup.** Lennox issues
+  the DDS permissions document for about 90 days, but the add-on kept reusing the
+  copy it downloaded on first start forever. It now renews its security bundle from
+  your Lennox login when less than 14 days remain — at startup, and while running
+  (checked every 6 hours, followed by a quick reconnect).
+- A failed renewal never discards a bundle that still works; it is retried later.
+- The log now shows how long the cached bundle is valid for
+  (`using cached provisioned bundle … valid until YYYY-MM-DD`).
+- Only applies when `lennox_email`/`lennox_password` are set. A manually supplied
+  bundle still has to be replaced by hand before it expires.
+
 ## 0.1.23
 
 - **The add-on now finds Lennox's relay server by itself.** At every start it asks
