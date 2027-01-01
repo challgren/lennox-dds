@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.25
+
+- **Fix: some temperature changes from Home Assistant were silently ignored.** The
+  thermostat keeps the cool setpoint at least 3°F above the heat setpoint and drops
+  any change that breaks that gap — for example raising heat to 74 while cool was
+  still at 71. The add-on now moves the other setpoint along, the same way the
+  Lennox app and the wall unit do (heat 74 → cool becomes 77).
+- The log shows when this happens (`[cmd] deadband: … -> …`).
+
 ## 0.1.24
 
 - **Fix: the add-on would stop working ~90 days after first setup.** Lennox issues

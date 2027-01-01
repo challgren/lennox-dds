@@ -114,6 +114,10 @@ struct PeriodSnapshot {
 };
 static std::map<std::string, PeriodSnapshot> g_period_cache;
 
+// Minimum gap (F) the thermostat keeps between heat and cool setpoints; observed
+// on the M30 as 68/71, 70/73, 74/77.
+static const double SETPOINT_DEADBAND_F = 3.0;
+
 // Fahrenheit -> Celsius rounded to the nearest 0.5 (matches the app's cspC/hspC:
 // 74F -> 23.5, 67F -> 19.5).
 static double f_to_c_half(double f) {
@@ -189,8 +193,22 @@ struct ScheduleWriter {
     PeriodSnapshot ps;
     { auto it = g_period_cache.find(sys_id); if (it != g_period_cache.end()) ps = it->second; }
 
-    const double eff_hsp  = (valid & PERIOD_VALID_HSP)        ? hsp        : ps.hsp;
-    const double eff_csp  = (valid & PERIOD_VALID_CSP)        ? csp        : ps.csp;
+    double eff_hsp = (valid & PERIOD_VALID_HSP) ? hsp : ps.hsp;
+    double eff_csp = (valid & PERIOD_VALID_CSP) ? csp : ps.csp;
+    // Keep the cool setpoint at least SETPOINT_DEADBAND_F above the heat setpoint.
+    // The M30 silently drops a period that violates this (e.g. hsp=74 with the
+    // cached csp=71); the app and the wall unit move the other setpoint along, so
+    // do the same. The setpoint the caller asked for wins; with both given, cool
+    // is pushed up.
+    if (eff_hsp > 0.0 && eff_csp > 0.0 && eff_csp < eff_hsp + SETPOINT_DEADBAND_F) {
+      const double was_hsp = eff_hsp, was_csp = eff_csp;
+      if ((valid & PERIOD_VALID_CSP) && !(valid & PERIOD_VALID_HSP))
+        eff_hsp = eff_csp - SETPOINT_DEADBAND_F;
+      else
+        eff_csp = eff_hsp + SETPOINT_DEADBAND_F;
+      std::cerr << "[cmd] deadband: hsp=" << was_hsp << " csp=" << was_csp
+                << " -> hsp=" << eff_hsp << " csp=" << eff_csp << "\n";
+    }
     const int    eff_mode = (valid & PERIOD_VALID_SYSTEMMODE) ? systemMode : ps.systemMode;
     const int    eff_fan  = (valid & PERIOD_VALID_FANMODE)    ? fanMode    : ps.fanMode;
 
